@@ -144,6 +144,8 @@ async def fetch_osm_munich_candidates(db_path: str | None = None) -> list[dict]:
                     "url": site,
                     "domain": dom,
                     "dist_km": dist,
+                    "lat": round(float(lat), 6),
+                    "lon": round(float(lon), 6),
                     "source": f"OSM ({office_type})",
                 })
     except Exception as exc:

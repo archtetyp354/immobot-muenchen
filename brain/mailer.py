@@ -1,161 +1,100 @@
 import asyncio
-import html
+from email.header import Header
+from email.mime.text import MIMEText
+from email.utils import formataddr, formatdate
 import logging
-import re
+import os
 import smtplib
-from email.message import EmailMessage
-from email.utils import make_msgid
-
-import db
-import learning
+from typing import Dict, Tuple
+from db import get_db, get_state, set_state
 
 logger = logging.getLogger("immobot-mailer")
-
-COUNTDOWN_SEC = 120
-EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
-SKIP_LOCAL = ("noreply", "no-reply", "donotreply", "datenschutz", "webmaster", "abuse", "postmaster")
-SKIP_HOSTS = ("example.com", "example.org", "changedetection.io", "sentry.io")
-
-_pending: dict[int, asyncio.Task] = {}
+_PENDING_TASKS: Dict[int, asyncio.Task] = {}
 
 
-def pick_recipient(text: str) -> str:
-    for match in EMAIL_RE.finditer(text or ""):
-        addr = match.group(0).strip().lower().rstrip(".")
-        local, _, host = addr.partition("@")
-        if not local or not host:
-            continue
-        if any(local.startswith(prefix) for prefix in SKIP_LOCAL):
-            continue
-        if host in SKIP_HOSTS or host.endswith(".png") or host.endswith(".jpg"):
-            continue
-        return addr
-    return ""
+def get_autopilot_mode() -> str:
+    db_mode = get_state("autopilot_mode", "").strip().lower()
+    if db_mode in ("auto", "countdown", "off"):
+        return db_mode
+    env_mode = os.environ.get("AUTOPILOT_MODE", "countdown").strip().lower()
+    return env_mode if env_mode in ("auto", "countdown", "off") else "countdown"
 
 
-def _smtp_send(recipient: str, subject: str, body: str, message_id: str):
-    msg = EmailMessage()
-    msg["From"] = db.SMTP_FROM
-    msg["To"] = recipient
-    msg["Subject"] = subject
-    msg["Message-ID"] = message_id
-    msg.set_content(body)
-    if db.SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(db.SMTP_HOST, db.SMTP_PORT, timeout=30) as smtp:
-            smtp.login(db.SMTP_USER, db.SMTP_PASSWORD)
-            smtp.send_message(msg)
-    else:
-        with smtplib.SMTP(db.SMTP_HOST, db.SMTP_PORT, timeout=30) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-            smtp.login(db.SMTP_USER, db.SMTP_PASSWORD)
-            smtp.send_message(msg)
+def set_autopilot_mode(mode: str) -> bool:
+    m = mode.strip().lower()
+    if m in ("auto", "countdown", "off"):
+        set_state("autopilot_mode", m)
+        return True
+    return False
 
 
-async def _deliver(inquiry_id: int) -> str:
-    row = learning.claim_for_send(inquiry_id)
-    if not row:
-        return "Schon weg oder abgebrochen."
-    _iid, recipient, subject, body, _fp, _pid = row
-    message_id = make_msgid(domain=(db.SMTP_FROM.split("@")[-1] or "immobot.local"))
+def is_already_sent(source_url: str, recipient_email: str, prop_fingerprint: str = "") -> bool:
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM sent_inquiries WHERE source_url = ? AND status = 'sent';", (source_url,)).fetchone():
+            return True
+        if prop_fingerprint and conn.execute("SELECT 1 FROM sent_inquiries WHERE recipient_email = ? AND property_fingerprint = ? AND status = 'sent';", (recipient_email.lower().strip(), prop_fingerprint)).fetchone():
+            return True
+    return False
+
+
+def send_smtp_sync(recipient_email: str, subject: str, body_text: str) -> Tuple[bool, str]:
+    smtp_host = os.environ.get("SMTP_HOST", "").strip()
+    smtp_port = int(os.environ.get("SMTP_PORT", "587").strip() or "587")
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_pass = os.environ.get("SMTP_PASSWORD", "").strip().replace(" ", "")
+    sender_name = os.environ.get("SMTP_SENDER_NAME", "Lukas Schweins").strip()
+    if not smtp_host or not smtp_user or not smtp_pass:
+        return False, "SMTP-Zugangsdaten in .env fehlen"
     try:
-        await asyncio.to_thread(_smtp_send, recipient, subject, body, message_id)
+        msg = MIMEText(body_text, "plain", "utf-8")
+        msg["Subject"] = Header(subject, "utf-8")
+        msg["From"] = formataddr((str(Header(sender_name, "utf-8")), smtp_user))
+        msg["To"] = recipient_email.strip()
+        msg["Date"] = formatdate(localtime=True)
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as s:
+                s.login(smtp_user, smtp_pass)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as s:
+                s.starttls()
+                s.login(smtp_user, smtp_pass)
+                s.send_message(msg)
+        return True, "E-Mail gesendet"
     except Exception as exc:
-        learning.mark_failed(inquiry_id)
-        logger.warning("SMTP-Fehler bei Anfrage %s: %s", inquiry_id, exc)
-        await db.send_telegram(
-            f"❌ <b>Bewerbung nicht raus:</b> {html.escape(recipient)}\n<i>{html.escape(str(exc)[:180])}</i>"
-        )
-        return "Versand fehlgeschlagen."
-    learning.mark_sent(inquiry_id, message_id)
-    await db.send_telegram(f"✉️ <b>Bewerbung raus</b> an {html.escape(recipient)}\n<i>{html.escape(subject[:120])}</i>")
-    return "Gesendet."
+        logger.exception("SMTP Fehler:")
+        return False, f"SMTP-Fehler: {str(exc)[:150]}"
 
 
-async def _countdown(inquiry_id: int):
-    try:
-        await asyncio.sleep(COUNTDOWN_SEC)
-        await _deliver(inquiry_id)
-    except asyncio.CancelledError:
-        return
-    finally:
-        _pending.pop(inquiry_id, None)
+async def execute_send(listing_id: int, recipient_email: str, subject: str, body: str, source_url: str, prop_fp: str = "") -> Tuple[bool, str]:
+    rec = recipient_email.lower().strip()
+    if not rec:
+        return False, "Keine E-Mail-Adresse vorhanden"
+    if is_already_sent(source_url, rec, prop_fp):
+        return False, "Bereits kontaktiert (Spam-Schutz)"
+    ok, msg = await asyncio.to_thread(send_smtp_sync, rec, subject, body)
+    if ok:
+        with get_db() as conn:
+            conn.execute("INSERT INTO sent_inquiries (listing_id, recipient_email, subject, body, source_url, property_fingerprint, status) VALUES (?, ?, ?, ?, ?, ?, 'sent');", (listing_id, rec, subject, body, source_url, prop_fp))
+            conn.execute("UPDATE seen_listings SET inquiry_status = 'sent' WHERE id = ?;", (listing_id,))
+            conn.execute("UPDATE source_stats SET inquiries_sent = inquiries_sent + 1 WHERE source_key = ?;", (source_url,))
+    return ok, msg
 
 
-def recover():
-    learning.expire_stale_scheduled()
-
-
-async def consider_autopilot(
-    listing_id: int,
-    property_id: int,
-    fingerprint: str,
-    title: str,
-    watch_url: str,
-    anschreiben: str,
-    recipient: str,
-    phone_e164: str = "",
-):
-    mode = db.get_mail_mode()
-    if mode == "off":
-        return
-    if not recipient:
-        await db.send_telegram(
-            f"✉️ <b>Keine Mailadresse</b> im Inserat von <b>{html.escape(title[:80])}</b>. Autopilot wartet."
-        )
-        return
-    if not db.smtp_ready():
-        await db.send_telegram("✉️ SMTP ist nicht gesetzt (SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM). Modus bleibt wirkungslos.")
-        return
-    if learning.already_mailed(fingerprint, recipient, phone_e164):
-        await db.send_telegram(f"✉️ <b>Doppel-Schutz:</b> {html.escape(recipient)} hat diese Wohnung schon bekommen.")
-        return
-
-    subject = f"Mietanfrage: {title[:90]}"
-    body = (anschreiben or "").strip() or f"Guten Tag,\n\nich interessiere mich für {title}.\n\n{watch_url}"
-    inquiry_id = learning.create_inquiry(
-        property_id=property_id,
-        listing_id=listing_id,
-        fingerprint=fingerprint,
-        recipient=recipient,
-        subject=subject,
-        body=body,
-        phone_e164=phone_e164,
-        status="scheduled",
-    )
-    if mode == "auto":
-        await _deliver(inquiry_id)
-        return
-
-    task = asyncio.create_task(_countdown(inquiry_id))
-    _pending[inquiry_id] = task
-    markup = {
-        "inline_keyboard": [[
-            {"text": "✉️ Jetzt senden", "callback_data": f"mnow:{inquiry_id}"},
-            {"text": "Abbrechen", "callback_data": f"mcan:{inquiry_id}"},
-        ]]
-    }
-    await db.send_telegram(
-        f"✉️ <b>Bewerbung in {COUNTDOWN_SEC}s</b> an {html.escape(recipient)}\n"
-        f"<i>{html.escape(subject)}</i>\n"
-        f"🔗 {html.escape(watch_url)}",
-        reply_markup=markup,
-    )
-
-
-async def send_now(inquiry_id: int) -> str:
-    task = _pending.pop(inquiry_id, None)
+def cancel_countdown(listing_id: int) -> bool:
+    task = _PENDING_TASKS.pop(listing_id, None)
     if task and not task.done():
         task.cancel()
-    return await _deliver(inquiry_id)
+        with get_db() as conn:
+            conn.execute("UPDATE seen_listings SET inquiry_status = 'cancelled' WHERE id = ?;", (listing_id,))
+        return True
+    return False
 
 
-async def cancel(inquiry_id: int) -> str:
-    task = _pending.pop(inquiry_id, None)
-    if task and not task.done():
-        task.cancel()
-    if learning.mark_cancelled(inquiry_id):
-        await db.send_telegram("✉️ Bewerbung abgebrochen, nichts ist rausgegangen.")
-        return "Abgebrochen."
-    return "Zu spät, die Mail ist schon raus oder weg."
+def register_countdown(listing_id: int, task: asyncio.Task):
+    _PENDING_TASKS[listing_id] = task
+
+
+def get_recent_inquiries(limit: int = 10) -> list[dict]:
+    with get_db() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, listing_id, recipient_email, subject, source_url, sent_at, invited, status FROM sent_inquiries ORDER BY id DESC LIMIT ?;", (limit,)).fetchall()]

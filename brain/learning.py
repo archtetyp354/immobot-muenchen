@@ -1,162 +1,30 @@
-import db
+from db import get_db
 
 
-def create_inquiry(
-    property_id: int,
-    listing_id: int,
-    fingerprint: str,
-    recipient: str,
-    subject: str,
-    body: str,
-    phone_e164: str = "",
-    status: str = "scheduled",
-) -> int:
-    with db.connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO inquiries (
-                property_id, listing_id, fingerprint, recipient, subject, body, phone_e164, channel, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'email', ?)
-            """,
-            (property_id, listing_id, fingerprint, recipient, subject, body, phone_e164, status),
-        )
-        return cur.lastrowid or 0
+def record_invitation(listing_id: int) -> tuple[bool, str]:
+    with get_db() as conn:
+        inq = conn.execute("SELECT id, recipient_email, subject, body, source_url FROM sent_inquiries WHERE listing_id = ? ORDER BY id DESC LIMIT 1;", (listing_id,)).fetchone()
+        if inq:
+            conn.execute("UPDATE sent_inquiries SET invited = 1, invited_at = CURRENT_TIMESTAMP WHERE id = ?;", (inq["id"],))
+            conn.execute("UPDATE source_stats SET invitations_received = invitations_received + 1 WHERE source_key = ?;", (inq["source_url"],))
+            conn.execute("INSERT INTO winning_inquiries (listing_id, source_domain, body, subject) VALUES (?, ?, ?, ?);", (listing_id, inq["source_url"], inq["body"], inq["subject"]))
+        lst = conn.execute("SELECT id, title, url FROM seen_listings WHERE id = ?;", (listing_id,)).fetchone()
+        if lst:
+            conn.execute("UPDATE seen_listings SET feedback = 'invite' WHERE id = ?;", (listing_id,))
+            if not inq:
+                conn.execute("UPDATE source_stats SET invitations_received = invitations_received + 1 WHERE source_key = ?;", (lst["url"],))
+            return True, f"Einladung erfasst für {lst['title']}!"
+        if inq:
+            return True, f"Einladung erfasst für Anfrage an {inq['recipient_email']}!"
+    return False, "Objekt nicht gefunden."
 
 
-def already_mailed(fingerprint: str, recipient: str, phone_e164: str = "") -> bool:
-    with db.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT 1 FROM inquiries
-            WHERE status IN ('scheduled', 'sending', 'sent', 'replied', 'invited')
-              AND created_at >= datetime('now', '-14 days')
-              AND (
-                    fingerprint = ?
-                    OR (recipient != '' AND lower(recipient) = lower(?) AND phone_e164 != '' AND phone_e164 = ?)
-                  )
-            LIMIT 1
-            """,
-            (fingerprint, recipient, phone_e164),
-        ).fetchone()
-        return row is not None
-
-
-def claim_for_send(inquiry_id: int) -> tuple | None:
-    with db.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT id, recipient, subject, body, fingerprint, property_id
-            FROM inquiries WHERE id = ? AND status = 'scheduled'
-            """,
-            (inquiry_id,),
-        ).fetchone()
-        if not row:
-            return None
-        conn.execute("UPDATE inquiries SET status = 'sending' WHERE id = ?", (inquiry_id,))
-        return row
-
-
-def mark_sent(inquiry_id: int, message_id: str):
-    with db.connect() as conn:
-        conn.execute(
-            """
-            UPDATE inquiries
-            SET status = 'sent', smtp_message_id = ?, sent_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (message_id, inquiry_id),
-        )
-
-
-def mark_failed(inquiry_id: int):
-    with db.connect() as conn:
-        conn.execute("UPDATE inquiries SET status = 'failed' WHERE id = ? AND status = 'sending'", (inquiry_id,))
-
-
-def mark_cancelled(inquiry_id: int) -> bool:
-    with db.connect() as conn:
-        cur = conn.execute(
-            "UPDATE inquiries SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'",
-            (inquiry_id,),
-        )
-        return cur.rowcount > 0
-
-
-def expire_stale_scheduled():
-    with db.connect() as conn:
-        conn.execute(
-            """
-            UPDATE inquiries
-            SET status = 'cancelled'
-            WHERE status = 'scheduled'
-              AND created_at < datetime('now', '-3 minutes')
-            """
-        )
-
-
-def find_inquiry_for_reply(from_addr: str, references: str) -> tuple | None:
-    from_addr = (from_addr or "").lower()
-    refs = references or ""
-    with db.connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, smtp_message_id, recipient, status, subject
-            FROM inquiries
-            WHERE status IN ('sent', 'replied', 'invited')
-              AND created_at >= datetime('now', '-45 days')
-            ORDER BY id DESC
-            LIMIT 80
-            """
-        ).fetchall()
-    for row in rows:
-        mid = row[1] or ""
-        if mid and mid in refs:
-            return row
-        if from_addr and from_addr == (row[2] or "").lower():
-            return row
-    return None
-
-
-def mark_reply(inquiry_id: int, invited: bool, note: str = ""):
-    status = "invited" if invited else "replied"
-    kind = "invitation" if invited else "reply"
-    with db.connect() as conn:
-        conn.execute(
-            """
-            UPDATE inquiries
-            SET status = ?, replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP)
-            WHERE id = ?
-            """,
-            (status, inquiry_id),
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO winning_inquiries (inquiry_id, kind, note) VALUES (?, ?, ?)",
-            (inquiry_id, kind, note[:240]),
-        )
-
-
-def conversion_stats() -> dict:
-    with db.connect() as conn:
-        hits = conn.execute("SELECT COUNT(*) FROM seen_listings").fetchone()[0]
-        sent = conn.execute(
-            "SELECT COUNT(*) FROM inquiries WHERE status IN ('sent', 'replied', 'invited')"
-        ).fetchone()[0]
-        replies = conn.execute(
-            "SELECT COUNT(*) FROM inquiries WHERE status IN ('replied', 'invited')"
-        ).fetchone()[0]
-        invites = conn.execute(
-            "SELECT COUNT(*) FROM winning_inquiries WHERE kind = 'invitation'"
-        ).fetchone()[0]
-    def rate(num: int, den: int) -> str:
-        if not den:
-            return "–"
-        return f"{round(100 * num / den)} %"
-    return {
-        "hits": hits,
-        "sent": sent,
-        "replies": replies,
-        "invites": invites,
-        "reply_rate": rate(replies, sent),
-        "invite_rate": rate(invites, sent),
-    }
+def get_winning_inquiry_samples(limit: int = 3) -> str:
+    with get_db() as conn:
+        rows = conn.execute("SELECT subject, body FROM winning_inquiries ORDER BY id DESC LIMIT ?;", (limit,)).fetchall()
+        if not rows:
+            return ""
+        out = ["STIL-VORBILDER (diese Anschreiben führten in München direkt zu Besichtigungen):\n"]
+        for idx, r in enumerate(rows, 1):
+            out.append(f"Beispiel {idx} Betreff: {r['subject']}\nText:\n{r['body']}\n---")
+        return "\n".join(out)
